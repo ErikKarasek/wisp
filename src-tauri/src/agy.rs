@@ -19,6 +19,10 @@ use std::thread;
 /// for this exact text to stop asking, so keep the two in step (`main.ts`).
 pub const LOGIN_NEEDED: &str = "Antigravity je odhlášený. Spusť v terminálu agy a přihlas se.";
 
+/// The model behind every question Wisp asks through agy. Antigravity retires names without
+/// notice and an unknown one just exits 1, so check it against `agy models` when answers stop.
+pub const MODEL: &str = "gemini-4-hydrogen-medium";
+
 pub fn bin() -> PathBuf {
     PathBuf::from(format!("{}/.local/bin/agy", std::env::var("HOME").unwrap_or_default()))
 }

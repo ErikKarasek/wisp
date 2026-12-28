@@ -114,7 +114,7 @@ pub fn read(path: &str, app: &str, title: &str) -> Result<Reading, String> {
         if title.is_empty() { String::new() } else { format!(" · {title}") }
     );
     let mut cmd = crate::agy::command();
-    cmd.args(["-p", &prompt, "--model", "gemini-3.8-flash-medium", "--output-format", "json", "--print-timeout", "3m", "--add-dir"])
+    cmd.args(["-p", &prompt, "--model", crate::agy::MODEL, "--output-format", "json", "--print-timeout", "3m", "--add-dir"])
         .arg(dir)
         .arg("--add-dir")
         .arg(developer())

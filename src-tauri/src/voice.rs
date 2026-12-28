@@ -145,7 +145,7 @@ pub fn understand(rec: Recording, agents: &[String]) -> Result<Heard, String> {
     // Once more if Gemini comes back empty-handed (it now and then does).
     for _ in 0..2 {
         let mut cmd = crate::agy::command();
-        cmd.args(["-p", &prompt, "--model", "gemini-3.8-flash-medium", "--output-format", "json", "--print-timeout", "90s", "--add-dir"]).arg(&dir).current_dir(&dir);
+        cmd.args(["-p", &prompt, "--model", crate::agy::MODEL, "--output-format", "json", "--print-timeout", "90s", "--add-dir"]).arg(&dir).current_dir(&dir);
         let out = crate::agy::output(cmd)?;
         let raw = String::from_utf8_lossy(&out.stdout);
         let v: serde_json::Value = raw.find('{').and_then(|i| serde_json::from_str(&raw[i..]).ok()).unwrap_or_default();
