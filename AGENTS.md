@@ -16,6 +16,10 @@ The five canonical triage roles, each label string equal to its name. All five a
 
 Single-context: `GLOSSARY.md` and `docs/adr/` at the repo root, neither created yet. Load the `agent-domain-docs` skill; see `docs/agents/domain.md`.
 
+## Design
+
+Read `DESIGN.md` before changing how the main window looks.
+
 ## The notch's card
 
 One element (`.steps` in `src/mini.ts`) holds every card, and several of them are written straight

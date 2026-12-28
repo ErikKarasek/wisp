@@ -20,7 +20,7 @@
         "minHeight": 520,
         "titleBarStyle": "Overlay",
         "hiddenTitle": true,
-        "backgroundColor": "#16171b"
+        "backgroundColor": "#17161b"
       },
       {
         "label": "panel",
