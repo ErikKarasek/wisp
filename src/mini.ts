@@ -185,7 +185,8 @@ const TERM = `<svg class="ic" viewBox="0 0 16 16"><rect x="1.5" y="2.5" width="1
 const COPY = `<svg class="ic" viewBox="0 0 16 16"><rect x="5" y="5" width="8.5" height="8.5" rx="1.6" fill="none" stroke="currentColor" stroke-width="1.2"/><path d="M3 10.5V3.8C3 3.4 3.4 3 3.8 3h6.7" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linecap="round"/></svg>`;
 
 export async function startNotch() {
-  const g = await invoke<{ notchWidth: number; barHeight: number; hasNotch: boolean }>("notch_geometry");
+  type Shape = { notchWidth: number; barHeight: number; hasNotch: boolean };
+  const g = await invoke<Shape>("notch_geometry");
   let cfg = await invoke<Cfg>("config_load").catch(() => ({}) as Cfg);
   let prefs: NotchPrefs = { ...defaultNotchPrefs(), ...(cfg.notchPrefs ?? {}) };
 
@@ -231,8 +232,13 @@ export async function startNotch() {
       <i class="countdown"></i>
     </div>`;
   const root = document.querySelector(".nt") as HTMLElement;
-  root.style.setProperty("--bar-h", `${g.barHeight}px`);
-  root.style.setProperty("--gap", g.hasNotch ? `${Math.round(g.notchWidth)}px` : "88px");
+  const fit = (g: Shape) => {
+    root.style.setProperty("--bar-h", `${g.barHeight}px`);
+    root.style.setProperty("--gap", g.hasNotch ? `${Math.round(g.notchWidth)}px` : "88px");
+  };
+  fit(g);
+  // Another display, or sharing to a TV: the notch may be gone or another size.
+  void listen<Shape>("notch-geometry", (e) => fit(e.payload));
   const $ = <T extends HTMLElement>(sel: string) => root.querySelector(sel) as T;
   const panes = $(".panes");
 
@@ -540,6 +546,10 @@ export async function startNotch() {
     }
   };
   void listen<boolean>("notch-open", (e) => setOpen(e.payload));
+  // Said again every second, in case the message above got lost. Only a difference counts.
+  void listen<boolean>("notch-sync", (e) => {
+    if (e.payload !== root.classList.contains("is-open")) setOpen(e.payload);
+  });
   // A reload starts with the closed shape drawn, while the native side may well be
   // holding the notch open (and taking every click over that whole area). Ask.
   void invoke<boolean>("notch_is_open").then((open) => open && setOpen(true)).catch(() => {});

@@ -535,6 +535,9 @@ type Card = { el: HTMLElement; mascot: MountedMascot; state: State; look: string
 const cards = new Map<string, Card>();
 const groupEls = new Map<string, HTMLElement>();
 
+/** These get a large card above the rest; everyone else is a quiet row. Worst first. */
+const LEAD: State[] = ["bad", "you", "new", "run"];
+
 function cardFor(item: Item, seed: number): Card {
   const look = JSON.stringify(item.character);
   let card = cards.get(item.id);
@@ -543,7 +546,7 @@ function cardFor(item: Item, seed: number): Card {
     el.className = "card";
     el.dataset.id = item.id;
     el.innerHTML = `<div class="bubble"></div><div class="m"></div>
-      <div class="name"><span class="t"></span><span class="chip"></span></div>
+      <div class="name"><span class="t"></span><b class="eng" hidden></b><span class="chip"></span></div>
       <div class="doing"></div><div class="when"></div>`;
     el.addEventListener("click", () => select(item.id));
     el.querySelector(".m")!.addEventListener("click", () => poke(item.id));
@@ -571,21 +574,21 @@ function cardFor(item: Item, seed: number): Card {
   q(".doing").textContent = item.doing;
   q(".doing").title = item.doing;
   q(".when").textContent = item.when;
+  const eng = q(".eng");
+  eng.hidden = !item.engine;
   if (item.engine) {
-    const tag = document.createElement("b");
-    tag.className = `eng ${{ ChatGPT: "gpt", Gemini: "gem", Claude: "cl" }[item.engine]}`;
-    tag.textContent = item.engineLabel ?? item.engine;
-    q(".when").prepend(tag);
+    eng.className = `eng ${{ ChatGPT: "gpt", Gemini: "gem", Claude: "cl" }[item.engine]}`;
+    eng.textContent = item.engineLabel ?? item.engine;
   }
-  // A poked character keeps its reaction until it calms down.
-  if (!poking(item.id)) q(".bubble").textContent = item.bubble ?? "";
+  card.el.classList.toggle("lead", LEAD.includes(item.state));
+  card.el.classList.toggle("bad", item.state === "bad");
+  card.el.classList.toggle("wants", item.state === "you" || item.state === "new");
   card.el.classList.toggle("sel", item.id === selected);
   return card;
 }
 
 // Poke a character: it jumps and looks surprised. Too many pokes make it cross.
 const pokes = new Map<string, number[]>();
-const poking = (id: string) => Date.now() - (pokes.get(id)?.at(-1) ?? 0) < 1200;
 function poke(id: string) {
   const card = cards.get(id);
   if (!card) return;
@@ -604,8 +607,7 @@ function poke(id: string) {
   window.setTimeout(() => {
     if (Date.now() - (pokes.get(id)?.at(-1) ?? 0) < 1100) return;
     card.mascot.setExpression(STATES[card.state].expr);
-    const item = allItems().find((i) => i.id === id);
-    bubble.textContent = item?.bubble ?? "";
+    bubble.textContent = "";
     if (cross) pokes.set(id, []);
   }, 1200);
 }
@@ -652,7 +654,7 @@ function renderMain() {
     if (!sec) {
       sec = document.createElement("section");
       sec.className = "group";
-      sec.innerHTML = `<h3></h3><div class="cards"></div>`;
+      sec.innerHTML = `<h3></h3><div class="cards leads"></div><div class="cards rest"></div>`;
       groupEls.set(g.id, sec);
     }
     main.appendChild(sec); // keeps group order; moving keeps the mascots alive
@@ -664,28 +666,37 @@ function renderMain() {
           ? `<span class="h-actions"><button class="add-job" data-act="newRoutine" data-company="${esc(g.company.id)}">+ Nová rutina</button>` +
             `<button class="add-job" data-act="newAgent" data-company="${esc(g.company.id)}">+ Nový agent</button></span>`
           : "");
-    const list = sec.querySelector(".cards") as HTMLElement;
+    const leads = sec.querySelector(".leads") as HTMLElement;
+    const rest = sec.querySelector(".rest") as HTMLElement;
     let notice = sec.querySelector(".notice") as HTMLElement | null;
     if (g.notice && !notice) {
       notice = document.createElement("div");
       notice.className = "notice";
       notice.innerHTML = `<div class="m"></div><span></span>`;
-      sec.insertBefore(notice, list);
+      sec.insertBefore(notice, leads);
       mountMascot(notice.querySelector(".m") as HTMLElement, { character: { color: "#8a909b" }, expression: "sad" });
     }
     if (notice) {
       notice.hidden = !g.notice;
       notice.querySelector("span")!.textContent = g.notice ?? "";
     }
-    let visible = 0;
-    g.items.forEach((item, i) => {
-      const card = cardFor(item, gi * 31 + i * 7);
-      list.appendChild(card.el);
+    const shown = { lead: 0, rest: 0 };
+    const place = (item: Item, seed: number) => {
+      const lead = LEAD.includes(item.state);
+      const card = cardFor(item, seed);
+      (lead ? leads : rest).appendChild(card.el);
       card.el.hidden = !matches(item);
-      if (!card.el.hidden) visible++;
+      if (!card.el.hidden) shown[lead ? "lead" : "rest"]++;
       seen.add(item.id);
-    });
-    sec.hidden = visible === 0 && !(g.notice && (filter === "all" || filter === g.id));
+    };
+    // The seed comes from the original place, so a character keeps its own rhythm when it moves up.
+    g.items
+      .map((item, i) => ({ item, seed: gi * 31 + i * 7 }))
+      .sort((a, b) => (LEAD.indexOf(a.item.state) + 1 || 9) - (LEAD.indexOf(b.item.state) + 1 || 9))
+      .forEach(({ item, seed }) => place(item, seed));
+    leads.hidden = shown.lead === 0;
+    rest.hidden = shown.rest === 0;
+    sec.hidden = shown.lead + shown.rest === 0 && !(g.notice && (filter === "all" || filter === g.id));
   });
   for (const [id, card] of cards) {
     if (!seen.has(id)) {
@@ -726,7 +737,6 @@ function groupLabel(g: Group) {
   return named[g.id] ?? g.note;
 }
 
-let legendEl: HTMLElement | null = null;
 function renderSide() {
   const items = allItems();
   const n = (f: (i: Item) => boolean) => items.filter(f).length;
@@ -828,20 +838,6 @@ function renderSide() {
     b.addEventListener("click", () => void moveAgents(b.dataset.handoff as Engine, b)),
   );
   side.querySelector<HTMLButtonElement>("button[data-handback]")?.addEventListener("click", (e) => void moveBack(e.currentTarget as HTMLButtonElement));
-
-  if (!legendEl) {
-    legendEl = document.createElement("div");
-    legendEl.innerHTML = `<h6>Co znamená výraz</h6><div class="legend"></div>`;
-    const list = legendEl.querySelector(".legend")!;
-    (["run", "ok", "done", "sleep", "you", "bad", "off"] as State[]).forEach((s, i) => {
-      const row = document.createElement("div");
-      row.className = "lg";
-      row.innerHTML = `<div class="m"></div>${STATES[s].label}`;
-      list.appendChild(row);
-      mountMascot(row.querySelector(".m") as HTMLElement, { character: { color: "#8b9cff" }, expression: STATES[s].expr, seed: 70 + i });
-    });
-  }
-  side.appendChild(legendEl);
 }
 
 // ---------- handing work to the engine that has room (handoff.ts, issue #27) ----------

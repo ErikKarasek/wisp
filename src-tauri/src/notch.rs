@@ -33,7 +33,7 @@ const OPEN_H: f64 = 250.0;
 /// Without a notch, a pill this wide sits at the top centre of the menu bar.
 const NO_NOTCH_W: f64 = 180.0;
 
-#[derive(Clone, Copy, Serialize, Default)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct Geometry {
     /// Top-left of the screen, in the global coordinates Tauri uses.
@@ -74,8 +74,9 @@ pub fn geometry() -> Option<Geometry> {
         }
         let primary: *mut AnyObject = msg_send![screens, objectAtIndex: 0usize];
         let primary_frame: NSRect = msg_send![primary, frame];
-        // The built-in display is the one with a top inset; otherwise the main one.
-        let mut screen: *mut AnyObject = msg_send![cls, mainScreen];
+        // The built-in display is the one with a top inset; otherwise the one with the menu bar.
+        // Not `mainScreen`: that is whichever has the focus, and the notch would jump after it.
+        let mut screen = primary;
         let mut has_notch = false;
         for i in 0..count {
             let s: *mut AnyObject = msg_send![screens, objectAtIndex: i];
@@ -152,6 +153,8 @@ pub fn left_down() -> bool {
 
 /// Away from the Mac this long, the closed notch hides; alerts still show.
 const AWAY_SECS: f64 = 180.0;
+/// No key, click or move for this long: a cursor lying on the open notch is not somebody reading.
+const LEFT_SECS: f64 = 30.0;
 #[link(name = "CoreFoundation", kind = "framework")]
 extern "C" {
     fn CFRelease(cf: *const c_void);
@@ -184,6 +187,18 @@ struct State {
     click_set: Option<Instant>,
     away: bool,
     away_checked: Option<Instant>,
+    /// Where the cursor lay when the notch opened or closed on its own. Until it moves from
+    /// there, it says nothing about anybody looking.
+    resting: Option<(f64, f64)>,
+    /// When the page was last told whether it is open, and the screen last looked at.
+    synced: Option<Instant>,
+    /// A new geometry seen once; macOS passes through half-done ones while displays change.
+    seen: Option<Geometry>,
+    /// Until when a peek asked to be seen. Hovering ends the peek but not this, so a question
+    /// under a still cursor stays as long as somebody can answer it.
+    wanted_until: Option<Instant>,
+    /// Tries at putting the window back since it last sat where it belongs.
+    nudges: u8,
 }
 
 static STATE: Mutex<State> = Mutex::new(State {
@@ -198,10 +213,83 @@ static STATE: Mutex<State> = Mutex::new(State {
     click_set: None,
     away: false,
     away_checked: None,
+    resting: None,
+    synced: None,
+    seen: None,
+    wanted_until: None,
+    nudges: 0,
 });
 
 pub(crate) fn inside(p: (f64, f64), r: (f64, f64, f64, f64), margin: f64) -> bool {
     p.0 >= r.0 - margin && p.0 <= r.0 + r.2 + margin && p.1 >= r.1 - margin && p.1 <= r.1 + r.3 + margin
+}
+
+/// Whether the cursor still lies where it did; a nudge of the desk is not a move.
+fn still(from: Option<(f64, f64)>, p: (f64, f64)) -> bool {
+    from.is_some_and(|f| (f.0 - p.0).abs() <= 4.0 && (f.1 - p.1).abs() <= 4.0)
+}
+
+/// Whether the cursor keeps the open notch open. The open notch covers a good part of the
+/// screen's top, so when it opens on its own the cursor is often under it already, over a
+/// browser's tabs. That is not somebody reading it, and neither is a cursor left there by
+/// somebody who has gone.
+fn holds_open(p: (f64, f64), open: (f64, f64, f64, f64), resting: Option<(f64, f64)>, left: bool) -> bool {
+    inside(p, open, 10.0) && !still(resting, p) && !left
+}
+
+/// The window's frame in the same top-left coordinates `Geometry` uses. Main thread only.
+fn frame_of(window: &tauri::WebviewWindow) -> Option<(f64, f64, f64, f64)> {
+    let ns = window.ns_window().ok()? as *mut AnyObject;
+    unsafe {
+        let screens: *mut AnyObject = msg_send![AnyClass::get(c"NSScreen")?, screens];
+        let count: usize = msg_send![screens, count];
+        if count == 0 {
+            return None;
+        }
+        let primary: *mut AnyObject = msg_send![screens, objectAtIndex: 0usize];
+        let screen: NSRect = msg_send![primary, frame];
+        let f: NSRect = msg_send![ns, frame];
+        Some((f.origin.x, screen.size.height - f.origin.y - f.size.height, f.size.width, f.size.height))
+    }
+}
+
+/// Follow the displays: sharing to a TV changes the resolution or takes the notch away, and
+/// macOS moves and shrinks windows of its own accord while it happens. Main thread only.
+fn follow_screen(app: &AppHandle) {
+    let (Some(now), Some(window)) = (geometry(), app.get_webview_window(LABEL)) else { return };
+    let rect = {
+        let mut s = STATE.lock().unwrap();
+        if !s.enabled {
+            return;
+        }
+        if now == s.geometry {
+            s.seen = None;
+        } else if s.seen != Some(now) {
+            s.seen = Some(now);
+            return;
+        } else {
+            s.geometry = now;
+            s.seen = None;
+            s.nudges = 0;
+            let _ = app.emit_to(LABEL, "notch-geometry", now);
+            if app.get_webview_window("glow").and_then(|w| w.is_visible().ok()).unwrap_or(false) {
+                glow_place(app, now);
+            }
+        }
+        let rect = s.geometry.open();
+        let at = frame_of(&window).unwrap_or(rect);
+        if [at.0 - rect.0, at.1 - rect.1, at.2 - rect.2, at.3 - rect.3].iter().all(|d| d.abs() <= 1.0) {
+            s.nudges = 0;
+            return;
+        }
+        // macOS may refuse the place for good; do not fight it every second.
+        if s.nudges >= 5 {
+            return;
+        }
+        s.nudges += 1;
+        rect
+    };
+    place(app, rect);
 }
 
 fn place(app: &AppHandle, rect: (f64, f64, f64, f64)) {
@@ -276,6 +364,15 @@ pub fn setup(app: &AppHandle) {
             }
         }
 
+        // The page hears about opening and closing once, and a lost message would leave it drawn
+        // open over everything for good. Repeat it; the page acts only when it disagrees.
+        if s.synced.is_none_or(|t| now.duration_since(t) > Duration::from_secs(1)) {
+            s.synced = Some(now);
+            let _ = app.emit_to(LABEL, "notch-sync", s.open);
+            let app2 = app.clone();
+            let _ = app.run_on_main_thread(move || follow_screen(&app2));
+        }
+
         // Only the drawn notch takes clicks; the rest of the window is see-through.
         // Said again every second even when nothing changed. The call is cheap, and a setting
         // that never landed (the main thread's closure ran while the window was being shown or
@@ -289,8 +386,11 @@ pub fn setup(app: &AppHandle) {
             set_click_through(&app, !wants_clicks);
         }
 
+        if !still(s.resting, p) {
+            s.resting = None;
+        }
         if !s.open {
-            if inside(p, closed, 2.0) {
+            if inside(p, closed, 2.0) && s.resting.is_none() {
                 let since = *s.hover_since.get_or_insert(now);
                 if now.duration_since(since) > Duration::from_millis(100) {
                     s.open = true;
@@ -304,7 +404,8 @@ pub fn setup(app: &AppHandle) {
             }
         } else {
             let peeking = s.peek_until.is_some_and(|t| now < t);
-            if inside(p, g.open(), 10.0) {
+            let left = !s.wanted_until.is_some_and(|t| now < t) && idle_secs() >= LEFT_SECS;
+            if holds_open(p, g.open(), s.resting, left) {
                 if s.outside_since.is_some() || s.peek_until.is_some() {
                     let _ = app.emit_to(LABEL, "notch-countdown", 0u64);
                 }
@@ -320,6 +421,8 @@ pub fn setup(app: &AppHandle) {
                     s.open = false;
                     s.outside_since = None;
                     s.peek_until = None;
+                    // A cursor lying on the notch itself must not open it right back.
+                    s.resting = Some(p);
                     drop(s);
                     set_open(&app, false, g);
                 }
@@ -333,6 +436,8 @@ pub fn set_enabled(app: &AppHandle, enabled: bool) {
         let mut s = STATE.lock().unwrap();
         s.enabled = enabled;
         s.open = false;
+        // Starting under a parked cursor is not a hover.
+        s.resting = cursor();
         // Screens change (lid, external monitor); read the notch again.
         if let Some(g) = geometry() {
             s.geometry = g;
@@ -360,7 +465,12 @@ pub fn peek(app: &AppHandle, millis: u64) {
         if !s.enabled {
             return;
         }
+        // Somebody who already has it open by hand keeps it.
+        if !s.open || s.resting.is_some() {
+            s.resting = cursor();
+        }
         s.peek_until = Some(Instant::now() + Duration::from_millis(millis));
+        s.wanted_until = s.peek_until;
         s.outside_since = None;
         let _ = app.emit_to(LABEL, "notch-countdown", millis);
         s.open = true;
@@ -380,18 +490,23 @@ pub fn glow_set(app: &AppHandle, on: bool) {
         let _ = w.hide();
         return;
     }
-    let g = geometry().unwrap_or_else(current_geometry);
-    let _ = w.set_size(LogicalSize::new(g.screen_width, g.screen_height));
-    let _ = w.set_position(LogicalPosition::new(g.screen_x, g.screen_y));
+    glow_place(app, geometry().unwrap_or_else(current_geometry));
     let _ = w.set_ignore_cursor_events(true);
     float_over_menu_bar(&w);
     let _ = w.show();
+}
+
+fn glow_place(app: &AppHandle, g: Geometry) {
+    let Some(w) = app.get_webview_window("glow") else { return };
+    let _ = w.set_size(LogicalSize::new(g.screen_width, g.screen_height));
+    let _ = w.set_position(LogicalPosition::new(g.screen_x, g.screen_y));
 }
 
 /// Stop holding the notch open after a peek; it closes once the cursor is away.
 pub fn release() {
     if let Ok(mut s) = STATE.lock() {
         s.peek_until = None;
+        s.wanted_until = None;
     }
 }
 
@@ -426,4 +541,39 @@ pub fn set_close_delay(millis: u64) {
 pub fn set_wing(width: f64) {
     // 0 hides the wings entirely (away from the Mac): only the notch itself is left.
     WING.store(width.clamp(0.0, 320.0) as u32, std::sync::atomic::Ordering::Relaxed);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const OPEN: (f64, f64, f64, f64) = (90.0, 0.0, 1100.0, 250.0);
+
+    #[test]
+    fn a_cursor_that_was_already_there_does_not_hold_it_open() {
+        let p = (400.0, 80.0);
+        assert!(!holds_open(p, OPEN, Some(p), false));
+        assert!(!holds_open((402.0, 79.0), OPEN, Some(p), false));
+    }
+
+    #[test]
+    fn moving_over_it_holds_it_open() {
+        assert!(holds_open((430.0, 80.0), OPEN, Some((400.0, 80.0)), false));
+        assert!(holds_open((400.0, 80.0), OPEN, None, false));
+        assert!(!holds_open((400.0, 400.0), OPEN, None, false));
+    }
+
+    #[test]
+    fn a_cursor_left_behind_does_not_hold_it_open() {
+        assert!(!holds_open((400.0, 80.0), OPEN, None, true));
+    }
+
+    #[test]
+    fn it_stays_centred_when_a_tv_takes_the_notch_away() {
+        let tv = Geometry { screen_width: 1920.0, screen_height: 1080.0, bar_height: 24.0, ..Default::default() };
+        for r in [tv.open(), tv.closed()] {
+            assert_eq!(r.0 + r.2 / 2.0, 960.0);
+            assert!(r.2 >= NO_NOTCH_W);
+        }
+    }
 }
