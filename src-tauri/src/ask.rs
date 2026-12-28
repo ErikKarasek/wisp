@@ -18,7 +18,7 @@ pub fn ask_file(path: &str, question: &str) -> Result<String, String> {
          jako v chatu: bez nadpisů, nanejvýš pár vět nebo krátký seznam. Nic neměň, nic nespouštěj, jen čti."
     );
     let mut cmd = crate::agy::command();
-    cmd.args(["-p", &prompt, "--model", "gemini-3.8-flash-medium", "--print-timeout", "3m", "--add-dir"]).arg(dir).current_dir(dir);
+    cmd.args(["-p", &prompt, "--model", crate::agy::MODEL, "--print-timeout", "3m", "--add-dir"]).arg(dir).current_dir(dir);
     let out = crate::agy::output(cmd)?;
     let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
     if text.is_empty() {
@@ -43,7 +43,7 @@ pub fn ask_report(report: &str, thread: &str, question: &str) -> Result<String, 
          smíš je číst, ale nic nespouštěj a nic neměň."
     );
     let mut cmd = crate::agy::command();
-    cmd.args(["-p", &prompt, "--model", "gemini-3.8-flash-medium", "--output-format", "json", "--print-timeout", "4m"]).current_dir(&dev);
+    cmd.args(["-p", &prompt, "--model", crate::agy::MODEL, "--output-format", "json", "--print-timeout", "4m"]).current_dir(&dev);
     let out = crate::agy::output(cmd)?;
     let text = String::from_utf8_lossy(&out.stdout);
     let v: serde_json::Value = text.find('{').and_then(|i| serde_json::from_str(&text[i..]).ok()).unwrap_or_default();
@@ -69,7 +69,7 @@ pub fn ask_quick(question: &str, context: &str) -> Result<String, String> {
     let dir = std::env::temp_dir().join("dispecink-ask");
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let mut cmd = crate::agy::command();
-    cmd.args(["-p", &prompt, "--model", "gemini-3.8-flash-medium", "--output-format", "json", "--print-timeout", "2m"]).current_dir(&dir);
+    cmd.args(["-p", &prompt, "--model", crate::agy::MODEL, "--output-format", "json", "--print-timeout", "2m"]).current_dir(&dir);
     let out = crate::agy::output(cmd)?;
     let text = String::from_utf8_lossy(&out.stdout);
     let v: serde_json::Value = text.find('{').and_then(|i| serde_json::from_str(&text[i..]).ok()).unwrap_or_default();
