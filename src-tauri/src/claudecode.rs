@@ -318,6 +318,80 @@ fn respond(req: tiny_http::Request, body: String) {
     let _ = req.respond(tiny_http::Response::from_string(body).with_header(header));
 }
 
+/// Watches a session's transcript for the end of a request the notch is showing. Claude's own
+/// window asks at the same time, and nobody tells Wisp when the answer came from there; the
+/// tool's result (or its refusal) in the transcript does. Without it the card of a request long
+/// settled stayed over the screen until HOLD ran out.
+struct Settled {
+    path: PathBuf,
+    tool: String,
+    input: Value,
+    /// The file's length when the request came: an older result belongs to an older call.
+    from: u64,
+    read: u64,
+}
+
+impl Settled {
+    fn new(v: &Value, tool: &str, input: &Value) -> Option<Self> {
+        let path = PathBuf::from(v.get("transcript_path").and_then(Value::as_str)?);
+        let from = std::fs::metadata(&path).ok()?.len();
+        Some(Self { path, tool: tool.into(), input: input.clone(), from, read: from })
+    }
+
+    fn check(&mut self) -> bool {
+        use std::io::{Seek, SeekFrom};
+        /// The call itself is written around the time of the request, so it may be before `from`.
+        const BACK: u64 = 512 * 1024;
+        let Ok(mut f) = std::fs::File::open(&self.path) else { return false };
+        let len = f.metadata().map(|m| m.len()).unwrap_or(0);
+        if len <= self.read {
+            return false;
+        }
+        self.read = len;
+        let start = self.from.saturating_sub(BACK);
+        let mut buf = Vec::new();
+        if f.seek(SeekFrom::Start(start)).is_err() || f.read_to_end(&mut buf).is_err() {
+            return false;
+        }
+        let (mut at, mut calls, mut results) = (start, Vec::new(), Vec::new());
+        for line in buf.split_inclusive(|b| *b == b'\n') {
+            let new = at >= self.from;
+            at += line.len() as u64;
+            let Ok(d) = serde_json::from_slice::<Value>(line) else { continue };
+            for b in d.pointer("/message/content").and_then(Value::as_array).into_iter().flatten() {
+                let s = |k: &str| b.get(k).and_then(Value::as_str).unwrap_or("");
+                match s("type") {
+                    "tool_use" if s("name") == self.tool && b.get("input") == Some(&self.input) => calls.push(s("id").to_string()),
+                    "tool_result" if new => results.push(s("tool_use_id").to_string()),
+                    _ => {}
+                }
+            }
+        }
+        results.iter().any(|r| calls.contains(r))
+    }
+}
+
+/// Wait for the notch or the phone, or until the request is settled in Claude's own window.
+fn wait_for(rx: &std::sync::mpsc::Receiver<String>, hold: Duration, mut settled: Option<Settled>) -> String {
+    use std::sync::mpsc::RecvTimeoutError;
+    let until = std::time::Instant::now() + hold;
+    loop {
+        let left = until.saturating_duration_since(std::time::Instant::now());
+        match rx.recv_timeout(left.min(Duration::from_millis(500))) {
+            Ok(answer) => return answer,
+            Err(RecvTimeoutError::Disconnected) => return String::new(),
+            Err(RecvTimeoutError::Timeout) if left.is_zero() => return String::new(),
+            Err(RecvTimeoutError::Timeout) => {}
+        }
+        if settled.as_mut().is_some_and(Settled::check) {
+            return ELSEWHERE.into();
+        }
+    }
+}
+
+/// The answer that means there is nothing left to answer.
+const ELSEWHERE: &str = "elsewhere";
+
 fn permission(app: &AppHandle, v: &Value) -> String {
     // An agent's Claude asks only when its permission mode in Wisp says so (issue #26); in full
     // access it never gets here. With nobody at the terminal, Erik is the one to ask.
@@ -329,6 +403,7 @@ fn permission(app: &AppHandle, v: &Value) -> String {
         return json!({ "hookSpecificOutput": { "hookEventName": "PermissionRequest", "decision": { "behavior": "allow" } } }).to_string();
     }
     let input = v.get("tool_input").cloned().unwrap_or(Value::Null);
+    let settled = Settled::new(v, &tool, &input);
     let id = v
         .get("tool_use_id")
         .and_then(Value::as_str)
@@ -359,13 +434,14 @@ fn permission(app: &AppHandle, v: &Value) -> String {
         let sent = tauri::async_runtime::block_on(crate::telegram::send_buttons(&r, &hint, &buttons)).ok();
         sent.inspect(|m| crate::telegram::remember_perm(*m, &id)).map(|m| (r, m, text))
     });
-    let answer = rx.recv_timeout(if phone.is_some() { HOLD_AWAY } else { HOLD }).unwrap_or_default();
+    let answer = wait_for(&rx, if phone.is_some() { HOLD_AWAY } else { HOLD }, settled);
     if let Some((r, m, text)) = phone {
         crate::telegram::forget_perm(m);
         let what = match answer.as_str() {
             "allow" => "✓ povoleno".to_string(),
             "always" => "✓ povoleno i příště".to_string(),
             "deny" => "✗ zamítnuto".to_string(),
+            ELSEWHERE => "✓ vyřešeno na Macu".to_string(),
             a => match a.strip_prefix("deny:") {
                 Some(why) => format!("✗ zamítnuto: {}", why.trim()),
                 None => "→ zeptá se terminál".to_string(),
@@ -379,7 +455,7 @@ fn permission(app: &AppHandle, v: &Value) -> String {
     crate::notch::release();
     match decision(&answer, &ask.rule) {
         Some(decision) => json!({ "hookSpecificOutput": { "hookEventName": "PermissionRequest", "decision": decision } }).to_string(),
-        // "terminal" or no answer: Claude Code asks in the terminal.
+        // "terminal", settled elsewhere or no answer: Claude Code asks in the terminal, if it still has to.
         None => String::new(),
     }
 }
@@ -1119,6 +1195,39 @@ mod voice_tests {
         let (found, half) = read_new(&path, at);
         assert_eq!(found, vec![]);
         assert_eq!(half, at);
+        let _ = std::fs::remove_file(&path);
+    }
+}
+
+#[cfg(test)]
+mod settled_tests {
+    use super::*;
+    use std::io::Write;
+
+    #[test]
+    fn a_request_answered_elsewhere_ends_the_wait() {
+        let path = std::env::temp_dir().join(format!("wisp-settled-{}.jsonl", std::process::id()));
+        let input = json!({ "command": "git push" });
+        let call = |id: &str| format!("{}\n", json!({ "type": "assistant", "message": { "content": [{ "type": "tool_use", "id": id, "name": "Bash", "input": input }] } }));
+        let result = |id: &str| format!("{}\n", json!({ "type": "user", "message": { "content": [{ "type": "tool_result", "tool_use_id": id, "content": "ok" }] } }));
+        // The same command ran before; its result says nothing about this request.
+        std::fs::write(&path, format!("{}{}{}", call("old"), result("old"), call("now"))).unwrap();
+        let mut w = Settled::new(&json!({ "transcript_path": path }), "Bash", &input).unwrap();
+        assert!(!w.check());
+
+        let mut f = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
+        f.write_all(result("another").as_bytes()).unwrap();
+        assert!(!w.check());
+        f.write_all(result("now").as_bytes()).unwrap();
+        assert!(w.check());
+
+        let (tx, rx) = channel::<String>();
+        let w = Settled { read: 0, ..w };
+        assert_eq!(wait_for(&rx, Duration::from_secs(5), Some(w)), ELSEWHERE);
+        assert_eq!(decision(ELSEWHERE, "Bash"), None);
+        tx.send("allow".into()).unwrap();
+        assert_eq!(wait_for(&rx, Duration::from_secs(5), None), "allow");
+        assert_eq!(wait_for(&rx, Duration::from_millis(20), None), "");
         let _ = std::fs::remove_file(&path);
     }
 }

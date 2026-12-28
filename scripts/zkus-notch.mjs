@@ -402,6 +402,28 @@ async function main() {
   check("PR s červenou CI: karta neříká, že selhal", cervenyPr.head.includes("ČERVENÁ CI") && !cervenyPr.head.includes("SELHAL"), JSON.stringify(cervenyPr));
   check("PR s červenou CI: žádné „Zkusit znovu“, které nic neudělá", !cervenyPr.buttons.includes("Zkusit znovu") && cervenyPr.buttons.includes("Otevřít"), JSON.stringify(cervenyPr));
 
+  // ---- 12. The page follows the native side when a message got lost ----------
+  const isOpen = () => page.evaluate(() => document.querySelector(".nt").classList.contains("is-open"));
+  await open();
+  await fire("notch-open", true);
+  await fire("dispecink-state", snapshot());
+  await settle();
+  await fire("notch-sync", true);
+  const stays = await isOpen();
+  await fire("notch-sync", false);
+  await page.waitForTimeout(450);
+  const gone = await page.evaluate(() => getComputedStyle(document.querySelector(".panes")).display === "none");
+  check("zavírání: shodný stav nic nezmění", stays);
+  check("zavírání: ztracená zpráva nenechá notch viset otevřený", !(await isOpen()) && gone);
+
+  // ---- 13. Sharing to a TV: no notch, another bar ----------------------------
+  const vars = () => page.evaluate(() => ["--bar-h", "--gap"].map((v) => document.querySelector(".nt").style.getPropertyValue(v)).join(" "));
+  const before = await vars();
+  await fire("notch-geometry", { notchWidth: 0, barHeight: 24, hasNotch: false });
+  const tv = await vars();
+  await fire("notch-geometry", { notchWidth: 180, barHeight: 38, hasNotch: true });
+  check("televize: notch se přizpůsobí displeji a zase zpátky", before === "38px 180px" && tv === "24px 88px" && (await vars()) === before, `${before} → ${tv}`);
+
   check("stránka nespadla", errors.length === 0, errors.join("\n"));
 
   await browser.close();
