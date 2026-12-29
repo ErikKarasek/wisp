@@ -54,7 +54,6 @@ export type Item = {
   when: string;
   state: State;
   chip?: string;
-  bubble?: string;
   /** Agents: the subscription they run on. */
   engine?: "Claude" | "ChatGPT" | "Gemini";
   /** The tag's text when it isn't just the engine, e.g. AI Pro's Claude. */
@@ -197,7 +196,6 @@ export function jobItem(j: Job, now = Date.now()): Item {
 
   let state: State;
   let chip: string | undefined;
-  let bubble: string | undefined;
   let doing = info.doing;
 
   if (!j.loaded || j.disabled) {
@@ -209,15 +207,12 @@ export function jobItem(j: Job, now = Date.now()): Item {
     if (j.uptimeSecs != null) whenParts.push(`běží ${duration(j.uptimeSecs)}`);
   } else if (j.lastExit != null && j.lastExit !== 0) {
     state = "bad";
-    bubble = `kód ${j.lastExit}`;
     doing = j.lastLogLine ?? `Skončila s kódem ${j.lastExit}`;
   } else if (j.schedule.kind === "keepAlive") {
     state = "bad";
-    bubble = "neběží";
     doing = "Má běžet pořád, ale neběží";
   } else if (last && now - last < RECENT_MS) {
     state = "done";
-    bubble = "hotovo!";
   } else {
     state = "sleep";
   }
@@ -284,7 +279,6 @@ export function jobItem(j: Job, now = Date.now()): Item {
     when: whenParts.join(" · "),
     state,
     chip,
-    bubble,
     character: characterFor(j.label),
     facts,
     log: j.logPath ? { job: j.label } : null,
@@ -310,7 +304,6 @@ function agentItem(a: Obj, issues: Obj[], groupId: string, now: number): Item {
 
   let state: State;
   let chip: string | undefined;
-  let bubble: string | undefined;
   let ask: Item["ask"];
   let doing = a.title ?? "Agent";
 
@@ -319,14 +312,12 @@ function agentItem(a: Obj, issues: Obj[], groupId: string, now: number): Item {
     chip = "pozastavený";
   } else if (a.status === "error") {
     state = "bad";
-    bubble = "chyba";
     doing = a.errorReason ?? "Poslední běh selhal";
   } else if (a.status === "running") {
     state = "run";
     if (active) doing = `${active.identifier}: ${active.title}`;
   } else if (blocked) {
     state = "you";
-    bubble = "?";
     doing = `${blocked.identifier}: ${blocked.title}`;
     ask = { companyId: a.companyId, agentId: a.id, issueId: blocked.id, title: `${blocked.identifier}: ${blocked.title}` };
   } else if (active) {
@@ -374,7 +365,6 @@ function agentItem(a: Obj, issues: Obj[], groupId: string, now: number): Item {
     when,
     state,
     chip,
-    bubble,
     engine: a.adapterType === "codex_local" ? "ChatGPT" : "Claude",
     character: characterFor(`agent:${a.name}`),
     facts: tasks ? [...facts, ["Úkoly", tasks]] : facts,
@@ -394,7 +384,6 @@ function routineItem(r: Obj, agents: Obj[], groupId: string, now: number): Item 
   const schedule = triggers.map((t) => (t.cronExpression ? cronInWords(t.cronExpression) : t.kind)).join(", ");
 
   let state: State;
-  let bubble: string | undefined;
   let doing = `${agent ? agent.name : "Agent"} · ${schedule || "jen ručně"}`;
 
   if (r.status === "paused" || r.status === "archived") {
@@ -404,11 +393,9 @@ function routineItem(r: Obj, agents: Obj[], groupId: string, now: number): Item 
     doing = `${agent ? agent.name : "Agent"} na tom právě pracuje`;
   } else if (lastRun?.status === "failed") {
     state = "bad";
-    bubble = "selhala";
     doing = lastRun.failureReason ?? "Poslední běh selhal";
   } else if (!Number.isNaN(last) && now - last < RECENT_MS) {
     state = "done";
-    bubble = "hotovo!";
   } else {
     state = "sleep";
   }
@@ -436,7 +423,6 @@ function routineItem(r: Obj, agents: Obj[], groupId: string, now: number): Item 
     when: whenParts.join(" · ") || "zatím neběžela",
     state,
     chip: state === "sleep" ? "čeká" : undefined,
-    bubble,
     ...(agent ? { engine: agent.adapterType === "codex_local" ? ("ChatGPT" as const) : ("Claude" as const) } : {}),
     character: characterFor(`routine:${r.title}`),
     facts: [
@@ -529,20 +515,16 @@ export function cloudflareGroup(snap: CloudflareSnapshot, now = Date.now()): Gro
 
     let state: State;
     let chip: string | undefined;
-    let bubble: string | undefined;
     let doing = WORKERS[w.name] ?? "Worker";
     if (lastCron && lastCron.status !== "success") {
       state = "bad";
-      bubble = "cron selhal";
       doing = `Poslední cron skončil: ${lastCron.status}`;
     } else if (errors >= 5 && errors / Math.max(1, requests) > 0.01) {
       // A stray error now and then (a deploy, a dropped connection) isn't worth bothering Erik.
       state = "you";
-      bubble = `${errors} chyb`;
       doing = `${errors} chyb z ${requests} běhů za 24 h`;
     } else if (!Number.isNaN(lastMs) && now - lastMs < RECENT_MS) {
       state = "done";
-      bubble = "hotovo!";
     } else if (crons.length) {
       state = "sleep";
     } else if (requests > 0) {
@@ -567,7 +549,6 @@ export function cloudflareGroup(snap: CloudflareSnapshot, now = Date.now()): Gro
       when: when.join(" · "),
       state,
       chip,
-      bubble,
       character: characterFor(`cf:${w.name}`),
       facts: [
         ["Cron", every || "žádný"],
@@ -640,7 +621,6 @@ export function githubGroup(snap: GithubSnapshot, now = Date.now()): Group | nul
       const updated = run ? Date.parse(run.updatedAt) : NaN;
       let state: State;
       let chip: string | undefined;
-      let bubble: string | undefined;
       let doing = run ? `${short}: ${run.title}` : `${short}: zatím neběžel`;
       if (w.state !== "active") {
         state = "off";
@@ -649,10 +629,8 @@ export function githubGroup(snap: GithubSnapshot, now = Date.now()): Group | nul
         state = "run";
       } else if (run && run.conclusion && FAILED.has(run.conclusion)) {
         state = "bad";
-        bubble = "červená";
       } else if (run?.conclusion === "success" && now - updated < RECENT_MS) {
         state = "done";
-        bubble = "hotovo!";
       } else if (run?.conclusion === "success") {
         state = "ok";
         chip = "zelená";
@@ -689,7 +667,6 @@ export function githubGroup(snap: GithubSnapshot, now = Date.now()): Group | nul
         when: run ? `naposledy ${ago(updated, now)} · ${run.event}` : "zatím neběžel",
         state,
         chip,
-        bubble,
         character: characterFor(`gh:${r.repo}/${w.name}`),
         facts: [
           ["Repo", r.repo],
