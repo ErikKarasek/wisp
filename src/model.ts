@@ -764,8 +764,8 @@ export type GrokBotSnapshot = {
 
 /**
  * An agent of someone else's making, so this card only watches. Talking to it
- * happens in its own window, and its routines live in the cloud where nothing
- * here can see them, which is why there is no countdown to the next run.
+ * happens in its own window. Its routines run in the cloud and are not read
+ * here yet, which is why there is no countdown to the next run.
  */
 const ABOUT = "Agent od Cursoru nad Grokem, pracuje na svém počítači v cloudu";
 
