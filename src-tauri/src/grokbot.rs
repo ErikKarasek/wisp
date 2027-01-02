@@ -5,11 +5,12 @@
 //! of its backend, no token is needed, and a missing file only makes that one fact
 //! unknown: the app is someone else's and its layout can change without warning.
 //!
-//! What cannot be read this way: the routines, which live in the cloud, so the card
-//! shows the bot's state, not a countdown to Monday.
+//! Not read yet: the routines. They run in the cloud, but the app now caches their list
+//! here too (`automations.last-listed`). The card shows the bot's state only.
 
 use serde::Serialize;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 #[derive(Serialize, Default)]
 #[serde(rename_all = "camelCase")]
@@ -49,7 +50,7 @@ fn read_json(path: PathBuf) -> Option<serde_json::Value> {
     serde_json::from_str(&std::fs::read_to_string(path).ok()?).ok()
 }
 
-/// The persistence files are named after their key, base32 without padding
+/// The older `.blob` files are named after their key, base32 without padding
 /// (RFC 4648, lowercase). Decoding the name beats guessing from the contents.
 fn base32(name: &str) -> Option<String> {
     let mut bits = 0u32;
@@ -72,25 +73,52 @@ fn base32(name: &str) -> Option<String> {
     String::from_utf8(out).ok()
 }
 
-/// The persistence slice whose key ends in `suffix`.
-fn slice(suffix: &str) -> Option<serde_json::Value> {
-    let dir = support().join("sand-client-persistence");
+/// A `.kblob` file: the key as a JSON string on the first line, the value as JSON
+/// below it. The app moved its account slices to this format, under hashed names.
+fn kblob(raw: &str) -> Option<(String, &str)> {
+    let (key, value) = raw.split_once('\n')?;
+    Some((serde_json::from_str(key).ok()?, value))
+}
+
+/// The value in `dir` whose key ends in `suffix`, from either format. An update can
+/// leave the old file next to the new one, so the one written last wins.
+fn slice_in(dir: &Path, suffix: &str) -> Option<serde_json::Value> {
+    let mut newest: Option<(SystemTime, serde_json::Value)> = None;
     for entry in std::fs::read_dir(dir).ok()?.flatten() {
-        let file = entry.file_name();
-        let name = file.to_str()?;
-        let Some(stem) = name.strip_suffix(".blob") else { continue };
-        if base32(stem).is_some_and(|key| key.ends_with(suffix)) {
-            return read_json(entry.path());
+        let path = entry.path();
+        let value = match path.extension().and_then(|e| e.to_str()) {
+            Some("blob") => path
+                .file_stem()
+                .and_then(|stem| base32(stem.to_str()?))
+                .filter(|key| key.ends_with(suffix))
+                .and_then(|_| read_json(path.clone())),
+            Some("kblob") => std::fs::read_to_string(&path).ok().and_then(|raw| {
+                let (key, value) = kblob(&raw)?;
+                if !key.ends_with(suffix) {
+                    return None;
+                }
+                serde_json::from_str(value).ok()
+            }),
+            _ => None,
+        };
+        let Some(value) = value else { continue };
+        let at = entry.metadata().and_then(|m| m.modified()).unwrap_or(SystemTime::UNIX_EPOCH);
+        if newest.as_ref().is_none_or(|(best, _)| at > *best) {
+            newest = Some((at, value));
         }
     }
-    None
+    newest.map(|(_, value)| value)
+}
+
+fn slice(suffix: &str) -> Option<serde_json::Value> {
+    slice_in(&support().join("sand-client-persistence"), suffix)
 }
 
 /// The newest session file the app keeps for its own crash reporting: the version
 /// it runs, its pid, and when it last said it was alive.
 fn session() -> Option<serde_json::Value> {
     let dir = support().join("dune-reliability/sessions");
-    let mut newest: Option<(std::time::SystemTime, PathBuf)> = None;
+    let mut newest: Option<(SystemTime, PathBuf)> = None;
     for entry in std::fs::read_dir(dir).ok()?.flatten() {
         if !entry.file_name().to_string_lossy().ends_with(".running.json") {
             continue;
@@ -177,6 +205,30 @@ mod tests {
     #[test]
     fn base32_refuses_what_is_not_base32() {
         assert_eq!(base32("tohle-neni-base32!"), None);
+    }
+
+    #[test]
+    fn slice_reads_both_formats_and_prefers_the_newer_file() {
+        let dir = std::env::temp_dir().join(format!("wisp-grokbot-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // The name decodes to "sand.client.slice.client-meta.account-slot".
+        let old = dir.join("onqw4zbomnwgszlooqxhg3djmnss4y3mnfsw45bnnvsxiyjomfrwg33vnz2c243mn52a.blob");
+        std::fs::write(&old, r#"{"value":"old"}"#).unwrap();
+        assert_eq!(slice_in(&dir, "account-slot").unwrap()["value"], "old");
+
+        let hour_ago = SystemTime::now() - std::time::Duration::from_secs(3600);
+        std::fs::File::options().write(true).open(&old).unwrap().set_modified(hour_ago).unwrap();
+        std::fs::write(
+            dir.join("3e3rkcyz.kblob"),
+            "\"sand.client.slice.client-meta.account-slot\"\n{\"value\":\"new\"}",
+        )
+        .unwrap();
+        // A broken file must not hide the good ones.
+        std::fs::write(dir.join("broken.kblob"), "no key here").unwrap();
+        assert_eq!(slice_in(&dir, "account-slot").unwrap()["value"], "new");
+        assert!(slice_in(&dir, "weekly-usage.cache").is_none());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
